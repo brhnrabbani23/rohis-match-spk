@@ -6,6 +6,15 @@ import time
 import datetime
 import altair as alt
 
+# BILP: SciPy MILP solver (HiGHS). Digunakan hanya pada halaman optimasi.
+import numpy as np
+try:
+    from scipy.optimize import milp, LinearConstraint, Bounds
+    SCIPY_MILP_AVAILABLE = True
+except ImportError:
+    milp = LinearConstraint = Bounds = None
+    SCIPY_MILP_AVAILABLE = False
+
 # ---------------------------------------------------------
 # 1. KONFIGURASI HALAMAN & TEMA ROHIS BLUE ELEGANT
 # ---------------------------------------------------------
@@ -2412,6 +2421,397 @@ st.markdown("""
 
 
 # ---------------------------------------------------------
+# 11A. MODUL OPTIMASI PENEMPATAN BILP (TAMBAHAN)
+# ---------------------------------------------------------
+# Modul ini berjalan TERPISAH dari penyimpanan hasil Profile Matching.
+# Tidak mengubah tabel hasil_ranking dan tidak menimpa rekomendasi PM.
+# Preferensi awal disimpan pada tabel khusus preferensi_bilp.
+
+BILP_DIVISIONS = [
+    "Syiar", "Tilawah (Kesenian)", "Da'i (Kesenian)", "Seni/Kaligrafi",
+    "PSDM", "Takmir Musholla", "CCI (Kesenian)", "Tahfidz (Kesenian)"
+]
+
+BILP_DIVISION_IDS = {
+    "Syiar": 1,
+    "Tilawah (Kesenian)": 2,
+    "Da'i (Kesenian)": 3,
+    "Seni/Kaligrafi": 4,
+    "PSDM": 5,
+    "Takmir Musholla": 7,
+    "CCI (Kesenian)": 8,
+    "Tahfidz (Kesenian)": 9,
+}
+
+BILP_TARGETS = {
+    "Syiar": [3, 3, 4, 3, 4],
+    "Tilawah (Kesenian)": [4, 4, 3, 3, 4],
+    "Da'i (Kesenian)": [3, 4, 4, 3, 4],
+    "Seni/Kaligrafi": [3, 3, 3, 4, 4],
+    "PSDM": [4, 4, 4, 3, 4],
+    "Takmir Musholla": [4, 4, 4, 3, 4],
+    "CCI (Kesenian)": [4, 4, 4, 3, 4],
+    "Tahfidz (Kesenian)": [4, 4, 3, 3, 4],
+}
+
+BILP_CORE = {
+    "Syiar": [2, 4],
+    "Tilawah (Kesenian)": [0, 1, 4],
+    "Da'i (Kesenian)": [1, 2, 4],
+    "Seni/Kaligrafi": [3, 4],
+    "PSDM": [2, 4],
+    "Takmir Musholla": [0, 1, 4],
+    "CCI (Kesenian)": [0, 1, 4],
+    "Tahfidz (Kesenian)": [0, 1, 4],
+}
+
+BILP_GAP_WEIGHTS = {
+    0: 5.0, 1: 4.5, -1: 4.0, 2: 3.5, -2: 3.0,
+    3: 2.5, -3: 2.0, 4: 1.5, -4: 1.0,
+}
+
+
+def bilp_ensure_preference_table():
+    """Membuat tabel preferensi tambahan tanpa mengubah tabel lama."""
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS preferensi_bilp (
+            kd_siswa VARCHAR(50) NOT NULL PRIMARY KEY,
+            id_divisi_preferensi INT NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """)
+
+
+def bilp_hitungan_profile_matching(nilai_aktual, divisi):
+    """Menghitung ulang skor PM dengan parameter artikel/notebook BILP."""
+    target = BILP_TARGETS[divisi]
+    core_idx = BILP_CORE[divisi]
+    secondary_idx = [i for i in range(5) if i not in core_idx]
+    weights = []
+    for i in range(5):
+        gap = int(nilai_aktual[i]) - int(target[i])
+        if gap not in BILP_GAP_WEIGHTS:
+            raise ValueError(
+                f"GAP {gap} di luar rentang -4 sampai +4 pada {divisi}. "
+                "Periksa nilai aktual dan profil target."
+            )
+        weights.append(BILP_GAP_WEIGHTS[gap])
+    ncf = float(np.mean([weights[i] for i in core_idx]))
+    nsf = float(np.mean([weights[i] for i in secondary_idx]))
+    return (0.60 * ncf) + (0.40 * nsf)
+
+
+def bilp_solve_assignment(df_scores, preferences, lower_capacity=4,
+                          upper_capacity=6, preference_bonus=0.01):
+    """Menyelesaikan BILP: satu divisi per anggota dan batas kapasitas divisi."""
+    if not SCIPY_MILP_AVAILABLE:
+        raise RuntimeError(
+            "SciPy MILP belum tersedia. Tambahkan scipy>=1.9.0 ke requirements.txt."
+        )
+
+    score_matrix = df_scores[BILP_DIVISIONS].to_numpy(dtype=float)
+    n_members, n_divisions = score_matrix.shape
+    if n_members == 0:
+        raise ValueError("Tidak ada anggota dengan lima nilai kriteria lengkap.")
+    if n_members < n_divisions * lower_capacity or n_members > n_divisions * upper_capacity:
+        raise ValueError(
+            f"Jumlah anggota valid {n_members} tidak memenuhi kapasitas total "
+            f"{n_divisions * lower_capacity}–{n_divisions * upper_capacity}. "
+            "Ubah batas kapasitas atau lengkapi data anggota."
+        )
+
+    preference_matrix = np.zeros((n_members, n_divisions), dtype=float)
+    for i, member_id in enumerate(df_scores.index):
+        preferred_division = preferences.get(member_id)
+        if preferred_division in BILP_DIVISIONS:
+            preference_matrix[i, BILP_DIVISIONS.index(preferred_division)] = 1.0
+
+    # scipy.optimize.milp meminimalkan fungsi objektif; tanda negatif mengubahnya
+    # menjadi maksimisasi skor PM + bonus preferensi.
+    objective = -(score_matrix + preference_bonus * preference_matrix).reshape(-1)
+    n_variables = n_members * n_divisions
+    constraints_matrix = np.zeros((n_members + n_divisions, n_variables))
+    lower_bounds = np.zeros(n_members + n_divisions)
+    upper_bounds = np.zeros(n_members + n_divisions)
+
+    # Setiap anggota harus memperoleh tepat satu divisi.
+    for i in range(n_members):
+        constraints_matrix[i, i*n_divisions:(i+1)*n_divisions] = 1.0
+        lower_bounds[i] = upper_bounds[i] = 1.0
+
+    # Setiap divisi harus menampung anggota sesuai batas kapasitas.
+    for j in range(n_divisions):
+        constraints_matrix[n_members + j, j::n_divisions] = 1.0
+        lower_bounds[n_members + j] = lower_capacity
+        upper_bounds[n_members + j] = upper_capacity
+
+    result = milp(
+        c=objective,
+        integrality=np.ones(n_variables, dtype=int),
+        bounds=Bounds(np.zeros(n_variables), np.ones(n_variables)),
+        constraints=LinearConstraint(
+            constraints_matrix, lower_bounds, upper_bounds
+        ),
+        options={"disp": False},
+    )
+    if not result.success or result.x is None:
+        raise RuntimeError(f"Solver BILP gagal: {result.message}")
+
+    decision = np.rint(result.x).astype(int).reshape(n_members, n_divisions)
+    if not np.all(decision.sum(axis=1) == 1):
+        raise RuntimeError("Validasi gagal: ada anggota yang tidak tepat satu penempatan.")
+    distribution = decision.sum(axis=0)
+    if np.any(distribution < lower_capacity) or np.any(distribution > upper_capacity):
+        raise RuntimeError("Validasi gagal: kapasitas divisi tidak terpenuhi.")
+
+    assigned_indices = np.argmax(decision, axis=1)
+    assigned_divisions = [BILP_DIVISIONS[j] for j in assigned_indices]
+    assigned_scores = np.array(
+        [score_matrix[i, j] for i, j in enumerate(assigned_indices)], dtype=float
+    )
+    preference_matches = int(
+        sum(
+            1 for i, member_id in enumerate(df_scores.index)
+            if preferences.get(member_id) == assigned_divisions[i]
+        )
+    )
+    return {
+        "decision": decision,
+        "assigned_divisions": assigned_divisions,
+        "assigned_scores": assigned_scores,
+        "distribution": distribution,
+        "preference_matches": preference_matches,
+        "objective_value": float(-result.fun),
+        "solver_message": result.message,
+    }
+
+
+def halaman_optimasi_bilp():
+    """Antarmuka optimasi global BILP; hasilnya tidak menimpa hasil PM."""
+    render_topbar("⚖️ Optimasi BILP")
+    render_page_header(
+        "⚖️", "Optimasi Penempatan BILP",
+        "Optimasi penempatan global berdasarkan skor Profile Matching, preferensi awal, dan kapasitas divisi."
+    )
+
+    st.info(
+        "BILP merupakan modul optimasi tambahan. Hasilnya disimpan sebagai "
+        "hasil simulasi dan TIDAK mengganti tabel hasil_ranking Profile Matching. "
+        "Keputusan akhir penempatan tetap berada pada Pembina/organisasi."
+    )
+
+    if not SCIPY_MILP_AVAILABLE:
+        st.error("Library SciPy MILP belum terpasang. Tambahkan `scipy>=1.9.0` pada requirements.txt lalu deploy ulang.")
+        return
+
+    try:
+        bilp_ensure_preference_table()
+        conn.commit()
+    except Exception as exc:
+        st.error(f"Tidak dapat menyiapkan tabel preferensi BILP: {exc}")
+        st.caption("Pastikan akun database memiliki izin CREATE TABLE dan foreign key kd_siswa sesuai tipe kolom siswa.kd_siswa.")
+        return
+
+    cursor.execute("SELECT kd_siswa, nama_siswa, kelas FROM siswa ORDER BY nama_siswa ASC")
+    members = cursor.fetchall()
+    if not members:
+        st.warning("Belum ada data anggota.")
+        return
+
+    cursor.execute("SELECT kd_siswa, id_divisi_preferensi FROM preferensi_bilp")
+    saved_preferences = {
+        row["kd_siswa"]: next(
+            (name for name, div_id in BILP_DIVISION_IDS.items()
+             if int(div_id) == int(row["id_divisi_preferensi"])), None
+        )
+        for row in cursor.fetchall()
+    }
+
+    st.markdown("### 1. Preferensi awal anggota")
+    st.caption(
+        "Preferensi diperlukan karena aplikasi lama belum menyimpan pilihan divisi awal. "
+        "Pilih preferensi berdasarkan data formulir pemetaan minat/bakat asli. "
+        "Preferensi ini menjadi bonus kecil 0,01 pada fungsi objektif BILP."
+    )
+    with st.form("form_preferensi_bilp"):
+        preference_inputs = {}
+        cols = st.columns(2)
+        for idx, member in enumerate(members):
+            member_id = member["kd_siswa"]
+            with cols[idx % 2]:
+                default_pref = saved_preferences.get(member_id)
+                options = ["— Belum dipilih —"] + BILP_DIVISIONS
+                default_index = options.index(default_pref) if default_pref in options else 0
+                selected = st.selectbox(
+                    f"{member['nama_siswa']} ({member['kelas']})",
+                    options=options,
+                    index=default_index,
+                    key=f"bilp_pref_{member_id}",
+                )
+                preference_inputs[member_id] = selected
+        save_preferences = st.form_submit_button(
+            "💾 Simpan Preferensi Anggota", type="primary", use_container_width=True
+        )
+
+    if save_preferences:
+        missing = [mid for mid, value in preference_inputs.items() if value == "— Belum dipilih —"]
+        if missing:
+            st.error(f"Masih ada {len(missing)} anggota yang belum memiliki preferensi. Lengkapi semuanya sebelum menyimpan.")
+        else:
+            try:
+                for member_id, division_name in preference_inputs.items():
+                    division_id = BILP_DIVISION_IDS[division_name]
+                    cursor.execute(
+                        """INSERT INTO preferensi_bilp (kd_siswa, id_divisi_preferensi)
+                           VALUES (%s, %s)
+                           ON DUPLICATE KEY UPDATE
+                           id_divisi_preferensi = VALUES(id_divisi_preferensi)""",
+                        (member_id, division_id),
+                    )
+                conn.commit()
+                catat_log("Menyimpan preferensi awal anggota untuk simulasi BILP")
+                st.success("Preferensi awal berhasil disimpan.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Gagal menyimpan preferensi BILP: {exc}")
+
+    st.markdown("### 2. Parameter kapasitas")
+    cap_col1, cap_col2, cap_col3 = st.columns(3)
+    with cap_col1:
+        lower_capacity = st.number_input("Kapasitas minimum/divisi", min_value=0, max_value=40, value=4, step=1)
+    with cap_col2:
+        upper_capacity = st.number_input("Kapasitas maksimum/divisi", min_value=1, max_value=40, value=6, step=1)
+    with cap_col3:
+        preference_bonus = st.number_input("Bonus preferensi (ε)", min_value=0.0, max_value=0.1, value=0.01, step=0.01, format="%.2f")
+    st.caption("Nilai awal 4–6 anggota/divisi dan ε = 0,01 mengikuti skenario eksperimen BILP. Ini parameter simulasi, bukan kuota resmi sekolah.")
+
+    st.markdown("### 3. Jalankan optimasi")
+    if st.button("🚀 Jalankan Optimasi BILP", type="primary", use_container_width=True, key="run_bilp_optimization"):
+        try:
+            cursor.execute("SELECT kd_siswa, id_kriteria, nilai_aktual FROM nilai_siswa ORDER BY kd_siswa, id_kriteria")
+            raw_marks = cursor.fetchall()
+            marks_by_member = {}
+            for mark in raw_marks:
+                marks_by_member.setdefault(mark["kd_siswa"], {})[int(mark["id_kriteria"])] = int(mark["nilai_aktual"])
+
+            cursor.execute("SELECT kd_siswa, id_divisi_preferensi FROM preferensi_bilp")
+            pref_rows = cursor.fetchall()
+            preferences = {
+                row["kd_siswa"]: next(
+                    (name for name, div_id in BILP_DIVISION_IDS.items()
+                     if int(div_id) == int(row["id_divisi_preferensi"])), None
+                )
+                for row in pref_rows
+            }
+
+            valid_members = []
+            incomplete_members = []
+            for member in members:
+                member_id = member["kd_siswa"]
+                member_marks = marks_by_member.get(member_id, {})
+                if set(member_marks.keys()) != {1, 2, 3, 4, 5}:
+                    incomplete_members.append(member["nama_siswa"])
+                    continue
+                if preferences.get(member_id) not in BILP_DIVISIONS:
+                    incomplete_members.append(member["nama_siswa"] + " (preferensi belum dipilih)")
+                    continue
+                valid_members.append((member, [member_marks[i] for i in range(1, 6)]))
+
+            if incomplete_members:
+                st.error(
+                    f"Ada {len(incomplete_members)} anggota dengan nilai/preferensi belum lengkap. "
+                    "Lengkapi data berikut sebelum optimasi: " + ", ".join(incomplete_members[:12])
+                    + (" ..." if len(incomplete_members) > 12 else "")
+                )
+            elif int(lower_capacity) > int(upper_capacity):
+                st.error("Kapasitas minimum tidak boleh lebih besar daripada kapasitas maksimum.")
+            else:
+                score_rows = []
+                member_ids = []
+                for member, actual_values in valid_members:
+                    member_id = member["kd_siswa"]
+                    member_ids.append(member_id)
+                    score_rows.append([
+                        bilp_hitungan_profile_matching(actual_values, division)
+                        for division in BILP_DIVISIONS
+                    ])
+                df_bilp_scores = pd.DataFrame(
+                    score_rows, index=member_ids, columns=BILP_DIVISIONS
+                )
+                solution = bilp_solve_assignment(
+                    df_bilp_scores, preferences,
+                    lower_capacity=int(lower_capacity),
+                    upper_capacity=int(upper_capacity),
+                    preference_bonus=float(preference_bonus),
+                )
+                output_rows = []
+                member_lookup = {m["kd_siswa"]: m for m, _ in valid_members}
+                for i, member_id in enumerate(df_bilp_scores.index):
+                    member = member_lookup[member_id]
+                    output_rows.append({
+                        "ID Anggota": member_id,
+                        "Nama Anggota": member["nama_siswa"],
+                        "Kelas": member["kelas"],
+                        "Preferensi Awal": preferences.get(member_id),
+                        "Hasil BILP": solution["assigned_divisions"][i],
+                        "Skor PM pada Divisi Terpilih": round(float(solution["assigned_scores"][i]), 4),
+                        "Sesuai Preferensi": "Ya" if preferences.get(member_id) == solution["assigned_divisions"][i] else "Tidak",
+                    })
+                result_df = pd.DataFrame(output_rows)
+                st.session_state["bilp_result_df"] = result_df
+                st.session_state["bilp_distribution"] = {
+                    BILP_DIVISIONS[i]: int(solution["distribution"][i])
+                    for i in range(len(BILP_DIVISIONS))
+                }
+                st.session_state["bilp_mean_score"] = float(solution["assigned_scores"].mean())
+                st.session_state["bilp_pref_matches"] = int(solution["preference_matches"])
+                st.session_state["bilp_member_count"] = len(result_df)
+                st.session_state["bilp_solver_message"] = str(solution["solver_message"])
+                catat_log("Menjalankan simulasi optimasi penempatan BILP")
+                st.success("Optimasi BILP berhasil dan seluruh constraint tervalidasi.")
+        except Exception as exc:
+            st.error(f"Optimasi BILP tidak dapat diselesaikan: {exc}")
+
+    if "bilp_result_df" in st.session_state:
+        result_df = st.session_state["bilp_result_df"]
+        st.markdown("### 4. Hasil optimasi BILP")
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            st.metric("Anggota dialokasikan", st.session_state["bilp_member_count"])
+        with m2:
+            st.metric("Rata-rata skor PM terpilih", f"{st.session_state['bilp_mean_score']:.4f}")
+        with m3:
+            total_members = st.session_state["bilp_member_count"]
+            matches = st.session_state["bilp_pref_matches"]
+            st.metric("Sesuai preferensi awal", f"{matches}/{total_members}", f"{matches/total_members*100:.1f}%")
+
+        distribution_df = pd.DataFrame(
+            list(st.session_state["bilp_distribution"].items()),
+            columns=["Divisi", "Jumlah Anggota"],
+        )
+        left, right = st.columns([1, 1.5])
+        with left:
+            st.markdown("**Distribusi kapasitas**")
+            st.dataframe(distribution_df, use_container_width=True, hide_index=True)
+        with right:
+            st.markdown("**Penempatan setiap anggota**")
+            st.dataframe(result_df, use_container_width=True, hide_index=True)
+
+        csv_data = result_df.to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            "⬇️ Unduh Hasil BILP (CSV)", data=csv_data,
+            file_name="hasil_optimasi_bilp_rohismatch.csv",
+            mime="text/csv", use_container_width=True,
+        )
+        st.caption(
+            "Catatan: hasil BILP adalah solusi optimasi berdasarkan skor PM, preferensi "
+            "yang diinput, dan kapasitas yang dipilih. Hasil ini tidak otomatis menjadi "
+            "penempatan resmi dan tidak mengubah hasil Profile Matching yang sudah ada."
+        )
+
+
+# ---------------------------------------------------------
 # FINAL SAFE PATCH: TIGHTER TOP GAP WITHOUT CHANGING DESIGN
 # ---------------------------------------------------------
 st.markdown("""
@@ -2492,9 +2892,9 @@ else:
         username = st.session_state['username']
 
         if role_aktif == 'pengurus':
-            daftar_menu = ["🏠 Dashboard", "👥 Data Anggota", "⭐ Hasil Ranking", "⚙️ Pengaturan"]
+            daftar_menu = ["🏠 Dashboard", "👥 Data Anggota", "⭐ Hasil Ranking", "⚖️ Optimasi BILP", "⚙️ Pengaturan"]
         elif role_aktif == 'pembina':
-            daftar_menu = ["🏠 Dashboard", "📝 Input Penilaian", "⭐ Hasil Ranking", "⚙️ Pengaturan"]
+            daftar_menu = ["🏠 Dashboard", "📝 Input Penilaian", "⭐ Hasil Ranking", "⚖️ Optimasi BILP", "⚙️ Pengaturan"]
         else:
             daftar_menu = ["🏠 Dashboard", "⚙️ Pengaturan"]
 
@@ -2520,6 +2920,8 @@ else:
         halaman_input_nilai()
     elif menu_pilihan == "⭐ Hasil Ranking":
         halaman_hasil_spk()
+    elif menu_pilihan == "⚖️ Optimasi BILP":
+        halaman_optimasi_bilp()
     elif menu_pilihan == "⚙️ Pengaturan":
         halaman_profil()
 
