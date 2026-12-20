@@ -3,3 +3,4 @@ mysql-connector-python
 pandas
 openpyxl
 fpdf
+scipy>=1.9.0
