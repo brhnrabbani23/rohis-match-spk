@@ -2,9 +2,19 @@ import streamlit as st
 import streamlit.components.v1 as components
 import mysql.connector
 import pandas as pd
+import numpy as np
+import io
+import re
 import time
 import datetime
 import altair as alt
+
+try:
+    from scipy.optimize import milp, LinearConstraint, Bounds
+    from scipy.stats import spearmanr
+    SCIPY_AVAILABLE = True
+except ImportError:
+    SCIPY_AVAILABLE = False
 
 # ---------------------------------------------------------
 # 1. KONFIGURASI HALAMAN & TEMA ROHIS BLUE ELEGANT
@@ -648,8 +658,6 @@ def render_sidebar_logo():
     """, unsafe_allow_html=True)
 
 
-
-
 def render_sidebar_menu(menu_items, key_prefix="menu"):
     """Render menu sidebar dalam bentuk kotak tombol, bukan radio bullet."""
     active_menu = st.session_state.get('menu_aktif') or menu_items[0]
@@ -716,6 +724,7 @@ def render_sidebar_user_card(username, role_aktif):
         </div>
     </div>
     """, unsafe_allow_html=True)
+
 
 def close_sidebar_on_mobile():
     """Tutup sidebar otomatis SETELAH pengguna menekan menu navigasi, khusus di
@@ -818,20 +827,21 @@ def render_metric_card_custom(label: str, value: str, sub: str = "", accent: str
     </div>
     """, unsafe_allow_html=True)
 
+
 # ---------------------------------------------------------
 # 3. KONEKSI DATABASE (MULTI-USER ISOLATION)
 # ---------------------------------------------------------
-                                                                                                                                                                                                                                                                                                                                                                                                                                              
-def create_new_connection():                                                                                                                                                                                                                                                                                                                                                                         
-    return mysql.connector.connect(                                                                                                                                                                                                                                                                                                                                               
-        host=st.secrets["DB_HOST"],                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 
-        port=int(st.secrets["DB_PORT"]),                                                                                                                                                                                                                                                         
-        user=st.secrets["DB_USER"],                                                                                                                                                                                                                                                                                                                                                                                                                                              
-        password=st.secrets["DB_PASS"],                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
-        database=st.secrets["DB_NAME"],                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
-        use_pure=True,                                                                                                                                   
-        autocommit=True # Wajib agar data langsung tersimpan                                                                                                                             
-    )                                                                                                                                                                                                                                                                
+def create_new_connection():
+    return mysql.connector.connect(
+        host=st.secrets["DB_HOST"],
+        port=int(st.secrets["DB_PORT"]),
+        user=st.secrets["DB_USER"],
+        password=st.secrets["DB_PASS"],
+        database=st.secrets["DB_NAME"],
+        use_pure=True,
+        autocommit=True  # Wajib agar data langsung tersimpan
+    )
+
 
 # 1. Simpan koneksi secara eksklusif untuk masing-masing user (Private Session)
 if 'db_conn' not in st.session_state:
@@ -848,7 +858,8 @@ except Exception:
     conn = st.session_state['db_conn']
 
 # 3. Bikin kursor khusus untuk eksekusi query
-cursor = conn.cursor(dictionary=True)                                                                                                                                                                                                                  
+cursor = conn.cursor(dictionary=True)
+
 
 # ---------------------------------------------------------
 # 4. SESSION STATE & LOGGING
@@ -880,7 +891,6 @@ def catat_log(aksi):
         pass
 
 
-
 def get_tahun_ajaran():
     """Menghasilkan tahun ajaran otomatis berdasarkan tanggal saat aplikasi dibuka.
     Logika umum Indonesia: tahun ajaran baru dimulai sekitar Juli.
@@ -891,6 +901,7 @@ def get_tahun_ajaran():
     today = datetime.date.today()
     start_year = today.year if today.month >= 7 else today.year - 1
     return f"{start_year}/{start_year + 1}"
+
 
 def proses_logout():
     catat_log("Keluar (logout) dari sistem")
@@ -1122,7 +1133,7 @@ def halaman_dashboard():
             st.altair_chart(chart, use_container_width=True)
         else:
             st.info("Belum ada data penempatan divisi.")
-    
+
     with col_rank:
         cursor.execute("""
             SELECT s.nama_siswa, s.kelas,
@@ -1197,7 +1208,7 @@ def halaman_dashboard():
         html_parts.append('</div>')
 
         st.markdown("".join(html_parts), unsafe_allow_html=True)
-        
+
     # Log aktivitas terbaru (hanya jika login)
     if st.session_state['logged_in']:
         render_divider_arabic()
@@ -1270,12 +1281,12 @@ def halaman_data_siswa():
     if data_siswa:
             df_siswa = pd.DataFrame(data_siswa)
             df_siswa.columns = ['ID Siswa', 'Nama Lengkap', 'Kelas']
-        
+
             # Bikin salinan khusus untuk UI: Tambah kolom 'No.' berurutan & hilangkan 'ID Siswa'
             df_tampil = df_siswa.copy()
             df_tampil.insert(0, 'No.', range(1, len(df_tampil) + 1))
             df_tampil = df_tampil[['No.', 'Nama Lengkap', 'Kelas']]
-        
+
             # Tampilkan df_tampil, tapi biarkan df_siswa utuh untuk fitur Edit & Hapus di bawahnya
             st.dataframe(df_tampil, use_container_width=True, hide_index=True)
     else:
@@ -1311,14 +1322,14 @@ def halaman_data_siswa():
         if not df_siswa.empty:
             # Bikin kamus rahasia (ID -> Nama)
             map_siswa = dict(zip(df_siswa['ID Siswa'], df_siswa['Nama Lengkap']))
-            
+
             # Jurus format_func biar ID gaib
             kd = st.selectbox(
-                "Pilih Anggota yang akan diedit:", 
+                "Pilih Anggota yang akan diedit:",
                 options=list(map_siswa.keys()),
                 format_func=lambda x: map_siswa[x]
             )
-            
+
             cursor.execute("SELECT * FROM siswa WHERE kd_siswa = %s", (kd,))
             lama = cursor.fetchone()
             with st.form("form_edit_siswa"):
@@ -1345,16 +1356,16 @@ def halaman_data_siswa():
         if not df_siswa.empty:
             # Bikin kamus rahasia (ID -> Nama)
             map_siswa = dict(zip(df_siswa['ID Siswa'], df_siswa['Nama Lengkap']))
-            
+
             # Jurus format_func biar ID gaib
             kd = st.selectbox(
-                "Pilih Anggota yang akan dihapus:", 
+                "Pilih Anggota yang akan dihapus:",
                 options=list(map_siswa.keys()),
                 format_func=lambda x: map_siswa[x]
             )
-            
-            nama_hapus = map_siswa[kd] # Ambil nama langsung dari kamus
-            
+
+            nama_hapus = map_siswa[kd]  # Ambil nama langsung dari kamus
+
             st.markdown(f"""
             <div style="background:#FEF2F2;border:1px solid #FECACA;border-left:4px solid #EF4444;
                         border-radius:8px;padding:12px 16px;margin-bottom:12px;">
@@ -1484,10 +1495,10 @@ def halaman_input_nilai():
 
     # Buat dictionary pemetaan ID ke Nama Siswa
     map_siswa = {s['kd_siswa']: s['nama_siswa'] for s in data_siswa}
-    
+
     # Gunakan format_func untuk menyembunyikan ID di layar (tampil nama doang)
     kd_terpilih = st.selectbox(
-        "🎓 Pilih Siswa yang Dinilai:", 
+        "🎓 Pilih Siswa yang Dinilai:",
         options=list(map_siswa.keys()),
         format_func=lambda x: map_siswa[x]
     )
@@ -1541,7 +1552,7 @@ def halaman_input_nilai():
 
 
 # ---------------------------------------------------------
-# 11. HALAMAN HASIL SPK (PROFILE MATCHING)
+# 11. HALAMAN HASIL SPK (PROFILE MATCHING + OPTIMASI BILP)
 # ---------------------------------------------------------
 def bobot_gap(gap):
     mapping = {
@@ -1549,6 +1560,13 @@ def bobot_gap(gap):
         3: 2.5, -3: 2.0, 4: 1.5, -4: 1.0, 5: 0.5, -5: 0.0
     }
     return mapping.get(gap, 0.0)
+
+
+def bobot_gap_minimum(gap):
+    """Skema GAP Ambang Minimum: kelebihan kompetensi (GAP >= 0) mendapat bobot maksimum 5.0."""
+    if gap >= 0:
+        return 5.0
+    return bobot_gap(gap)
 
 
 def halaman_hasil_spk():
@@ -1775,7 +1793,7 @@ def halaman_hasil_spk():
             render_divider_arabic()
 
             filter_aktif = st.session_state['filter_divisi']
-            
+
             if filter_aktif == "Semua Divisi":
                 data_fil = data_mentah.copy()
                 data_fil.sort(
@@ -1785,7 +1803,7 @@ def halaman_hasil_spk():
             else:
                 # JURUS SULAP: Filter dulu siswanya, buang yang rekomendasinya nggak cocok!
                 data_fil = [d for d in data_mentah if filter_aktif in d['Rekomendasi']]
-                
+
                 # Setelah difilter, baru di-sort (urutkan) berdasarkan nilai tertingginya
                 data_fil.sort(
                     key=lambda x: (
@@ -1828,19 +1846,18 @@ def halaman_hasil_spk():
 
             if klasemen:
                 df_klas = pd.DataFrame(klasemen)
-                
+
                 # Cek apakah user sedang login (Pembina/Pengurus)
                 if st.session_state.get('logged_in'):
                     c_head, c_pdf, c_xls = st.columns([2, 1, 1])
                     with c_head:
                         st.markdown("### 🏆 Tabel Rekomendasi", unsafe_allow_html=True)
-                        
+
                         if st.session_state['filter_divisi'] == "Semua Divisi":
                             st.caption("Tabel menampilkan ranking rekomendasi utama berdasarkan hasil Profile Matching.")
                         else:
                             st.caption(f"Tabel menampilkan ranking talenta untuk divisi {st.session_state['filter_divisi']} berdasarkan nilai asli syarat utama, NCF, dan kecocokan divisi.")
 
-                    import io
                     buf = io.BytesIO()
                     with pd.ExcelWriter(buf, engine='openpyxl') as w:
                         df_klas.to_excel(w, index=False, sheet_name='Klasemen ROHIS')
@@ -1863,17 +1880,17 @@ def halaman_hasil_spk():
                                 self.ln(5)
 
                         # JURUS SULAP: Ubah kertas ke Landscape ('L')
-                        pdf = PDF('L', 'mm', 'A4') 
+                        pdf = PDF('L', 'mm', 'A4')
                         pdf.add_page()
-                        
+
                         filter_aktif = st.session_state['filter_divisi']
-                        
+
                         if filter_aktif == "Semua Divisi":
                             # PDF Format 7 Kolom (Kertas Landscape luasnya ~277mm)
                             headers = ["Rank", "Nama Siswa", "Kls", "Tes Umum (100)", "Kelayakan (5)", "Kecocokan(%)", "Rekomendasi"]
-                            widths  = [12, 55, 12, 30, 25, 25, 118] # Total Pas 277mm
+                            widths  = [12, 55, 12, 30, 25, 25, 118]  # Total Pas 277mm
 
-                            pdf.set_font("Arial", 'B', 9) # Font bisa digedein lagi ke 9
+                            pdf.set_font("Arial", 'B', 9)
                             for h, w in zip(headers, widths):
                                 pdf.cell(w, 10, h, 1, 0, 'C')
                             pdf.ln()
@@ -1881,7 +1898,7 @@ def halaman_hasil_spk():
                             pdf.set_font("Arial", size=9)
                             for _, row in df_klas.iterrows():
                                 pdf.cell(widths[0], 8, str(row['Rank']), 1, 0, 'C')
-                                pdf.cell(widths[1], 8, str(row['Nama Siswa'])[:30], 1, 0, 'L') # Nama bisa lebih panjang
+                                pdf.cell(widths[1], 8, str(row['Nama Siswa'])[:30], 1, 0, 'L')
                                 pdf.cell(widths[2], 8, str(row['Kelas']), 1, 0, 'C')
                                 pdf.cell(widths[3], 8, str(row['Nilai Tes Keseluruhan (Max 100)']), 1, 0, 'C')
                                 pdf.cell(widths[4], 8, str(row['Kelayakan Karakter (Max 5.0)']), 1, 0, 'C')
@@ -1889,16 +1906,16 @@ def halaman_hasil_spk():
 
                                 rek = str(row['Rekomendasi'])
                                 if len(rek) > 75:
-                                    rek = rek[:72] + "..." # Teks rekomendasi bisa panjang banget
+                                    rek = rek[:72] + "..."
                                 pdf.cell(widths[6], 8, rek, 1, 0, 'L')
                                 pdf.ln()
 
                         else:
                             # PDF Format 8 Kolom (Kertas Landscape ~277mm)
                             headers = ["Rank", "Nama Siswa", "Kls", "Umum(100)", "Khusus(100)", "Karakter(5)", "Cocok(%)", "Fokus Divisi"]
-                            widths  = [10, 48, 10, 23, 23, 22, 22, 119] # Total Pas 277mm
+                            widths  = [10, 48, 10, 23, 23, 22, 22, 119]  # Total Pas 277mm
 
-                            pdf.set_font("Arial", 'B', 9) # Font dibalikin ke 9
+                            pdf.set_font("Arial", 'B', 9)
                             for h, w in zip(headers, widths):
                                 pdf.cell(w, 10, h, 1, 0, 'C')
                             pdf.ln()
@@ -1915,10 +1932,10 @@ def halaman_hasil_spk():
 
                                 fokus = str(row['Fokus Divisi'])
                                 if len(fokus) > 70:
-                                    fokus = fokus[:67] + "..." # Divisi bisa muat panjang
+                                    fokus = fokus[:67] + "..."
                                 pdf.cell(widths[7], 8, fokus, 1, 0, 'L')
                                 pdf.ln()
-                       
+
                         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
                             pdf.output(tmp.name)
                             with open(tmp.name, "rb") as f:
@@ -1936,7 +1953,7 @@ def halaman_hasil_spk():
                 else:
                     # Tampilan khusus Tamu Publik (Tanpa tombol Export)
                     st.markdown("### 🏆 Tabel Rekomendasi", unsafe_allow_html=True)
-                    
+
                     if st.session_state['filter_divisi'] == "Semua Divisi":
                         st.caption("Tabel menampilkan ranking rekomendasi utama berdasarkan hasil Profile Matching.")
                     else:
@@ -1946,585 +1963,195 @@ def halaman_hasil_spk():
             else:
                 st.warning(f"Belum ada data untuk divisi: **{st.session_state['filter_divisi']}**")
 
-    # === PEMBINA: ada tab kalkulasi ===
-    if role_aktif == 'pembina':
-        tab_kalkulasi, tab_klasemen = st.tabs(["🧮 Kalkulasi Nilai", "📊 Klasemen & Rekomendasi"])
+    # ---------------------------------------------------------
+    # MODUL TAMBAHAN: OPTIMASI KAPASITAS BILP (TAHAP 2 SPK)
+    # ---------------------------------------------------------
+    def render_tab_optimasi_bilp():
+        st.markdown("""
+        <div style="background:#FFFFFF;border:1px solid #BFDBFE;border-left:4px solid #2563EB;border-radius:10px;padding:14px 16px;margin-bottom:14px;">
+            <div style="font-size:13px;font-weight:700;color:#1E3A8A;margin-bottom:6px;">⚖️ Tahap 2: Optimasi Penempatan Berkapasitas (Binary Integer Linear Programming / BILP)</div>
+            <div style="font-size:12px;color:#475569;line-height:1.7;">
+                Modul ini menggunakan skor kecocokan <strong>Profile Matching (S<sub>id</sub>)</strong> sebagai input ke dalam model optimasi
+                <strong>BILP</strong> (solver eksak <em>HiGHS</em> via <code>scipy.optimize.milp</code>) untuk memaksimalkan total kecocokan seluruh anggota
+                sekaligus menjaga jumlah anggota tiap divisi tetap berada dalam batas kapasitas minimal (<strong>L<sub>d</sub></strong>) dan maksimal (<strong>U<sub>d</sub></strong>),
+                serta memecah skor seri (<em>ties</em>) secara transparan menggunakan preferensi minat awal (<strong>&epsilon;</strong>).
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
 
-        with tab_kalkulasi:
-            df_target = pd.DataFrame([
-                {"Divisi / Peminatan": divisi, **target}
-                for divisi, target in TARGET_DIVISI.items()
-            ])
+        if not SCIPY_AVAILABLE:
+            st.error("⚠️ Pustaka `scipy` belum terpasang di lingkungan Streamlit ini. Tambahkan `scipy>=1.9.0` dan `numpy` ke file `requirements.txt` pada repositori GitHub Anda lalu deploy ulang.")
+            return
 
-            # Tambahkan ORDER BY nama_siswa ASC agar namanya urut dari A ke Z
-            cursor.execute("SELECT kd_siswa, nama_siswa FROM siswa ORDER BY nama_siswa ASC")
-            data_siswa = cursor.fetchall()
+        # 1. Pilih Sumber Data (Database MySQL atau Upload Excel GForm)
+        sumber_data = st.radio(
+            "📂 Pilih Sumber Data Evaluasi BILP:",
+            options=[
+                "🗄️ Data Langsung dari Database MySQL (Siswa dengan 5 Nilai Lengkap)",
+                "📄 Upload Excel GForm (Simulasi 40 Anggota — Sesuai Artikel)"
+            ],
+            horizontal=True,
+            key="bilp_sumber_data"
+        )
 
-            if not data_siswa:
-                st.warning("Belum ada data siswa di database.")
-            else:
-                # Buat dictionary pemetaan ID ke Nama Siswa
-                map_siswa = {s['kd_siswa']: s['nama_siswa'] for s in data_siswa}
-                
-                # Gunakan format_func untuk menyembunyikan ID dari pandangan user
-                kd_siswa = st.selectbox(
-                    "Pilih siswa untuk melihat proses rekomendasinya:", 
-                    options=list(map_siswa.keys()),
-                    format_func=lambda x: map_siswa[x]
-                )
-                
-                cursor.execute(
-                    "SELECT id_kriteria, nilai_aktual FROM nilai_siswa WHERE kd_siswa = %s ORDER BY id_kriteria ASC",
-                    (kd_siswa,)
-                )
-                data_nilai = cursor.fetchall()
+        df_input = pd.DataFrame()
+        mode_db = sumber_data.startswith("🗄️")
 
-                if len(data_nilai) < 5:
-                    st.markdown("""
-                    <div style="background:#FEF2F2;border:1px solid #FECACA;border-left:4px solid #EF4444;
-                                border-radius:8px;padding:12px 16px;">
-                        <div style="font-size:13px;color:#B91C1C;font-weight:500;">⚠️ Data Nilai Tidak Lengkap</div>
-                        <div style="font-size:12px;color:#475569;margin-top:4px;">
-                            Siswa ini belum memiliki data nilai pada 5 kriteria. Silakan input penilaian terlebih dahulu.
-                        </div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                else:
-                    nilai_aktual = {f"K{n['id_kriteria']}": n['nilai_aktual'] for n in data_nilai}
-
-                    render_divider_arabic()
-                    st.markdown(f"""
-                    <div style="background:#FFFFFF;border:1px solid #BFDBFE;border-radius:8px;padding:12px 16px;margin-bottom:12px;">
-                        <div style="font-size:12px;color:#64748B;margin-bottom:4px;">Nilai Aktual Terdaftar</div>
-                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                            {"".join([f'<span style="background:#DBEAFE;color:#2563EB;border:1px solid #93C5FD;border-radius:6px;padding:4px 10px;font-size:12px;font-weight:600;">{k}: {v}</span>' for k, v in nilai_aktual.items()])}
-                        </div>
-                    </div>
-                    """, unsafe_allow_html=True)
-
-                    df_gap = df_target.copy()
-                    kriteria_list = ["K1","K2","K3","K4","K5"]
-                    hasil_perh = []
-
-                    for i, row in df_gap.iterrows():
-                        ncf_t, ncf_c = 0, 0
-                        nsf_t, nsf_c = 0, 0
-                        
-                        divisi_hitung = row['Divisi / Peminatan']
-                        core_list = CORE_FACTOR_DIVISI.get(divisi_hitung, [])
-
-                        for k in kriteria_list:
-                            target = df_target.loc[i, k]
-                            aktual = nilai_aktual[k]
-                            gap = aktual - target
-                            df_gap.loc[i, k] = gap
-
-                            b = bobot_gap(gap)
-
-                            if k in core_list:
-                                ncf_t += b
-                                ncf_c += 1
-                            else:
-                                nsf_t += b
-                                nsf_c += 1
-                                
-                        ncf = ncf_t / ncf_c if ncf_c > 0 else 0
-                        nsf = nsf_t / nsf_c if nsf_c > 0 else 0
-                        hasil_perh.append({
-                            'Divisi / Peminatan': row['Divisi / Peminatan'],
-                            'NCF': ncf, 'NSF': nsf,
-                            'Skor Akhir': (0.6 * ncf) + (0.4 * nsf)
-                        })
-
-                    def color_gap(val):
-                        if isinstance(val, int):
-                            if val == 0: return 'color: #2563EB; font-weight: bold;'
-                            elif val > 0: return 'color: #0EA5E9;'
-                            elif val < 0: return 'color: #EF4444;'
-                        return ''
-
-                    st.markdown("""
-                    <div style="background:#FFFFFF;border:1px solid #BFDBFE;border-radius:10px;padding:14px 16px;margin-top:10px;">
-                        <div style="font-size:13px;font-weight:600;color:#2563EB;margin-bottom:6px;">ℹ️ Penjelasan Singkat Perhitungan</div>
-                        <div style="font-size:12px;color:#475569;line-height:1.7;">
-                            <strong>Selisih Nilai</strong> menunjukkan perbedaan antara kemampuan siswa dengan standar ideal divisi.<br>
-                            <strong>Kelayakan Karakter</strong> melihat seberapa pas sifat dominan siswa dengan kriteria wajib divisi.<br>
-                            <strong>Persentase Kecocokan</strong> adalah total kecocokan akhir siswa untuk direkomendasikan masuk divisi tersebut.
-                        </div>
-                    </div>
-                    """, unsafe_allow_html=True)
-
-                    tampil_detail = st.checkbox("Tampilkan detail perbandingan nilai dan hasil rekomendasi", key=f"detail_hasil_{kd_siswa}")
-                    if tampil_detail:
-                        st.markdown("### 1. Perbandingan Nilai Siswa dengan Kebutuhan Divisi")
-                        st.caption("Angka pada tabel menunjukkan selisih antara nilai siswa dan standar yang dibutuhkan tiap divisi. Nilai 0 berarti sangat sesuai.")
-                        st.dataframe(df_gap.style.map(color_gap, subset=kriteria_list), hide_index=True, use_container_width=True)
-                        df_hasil = pd.DataFrame(hasil_perh).sort_values("Skor Akhir", ascending=False).reset_index(drop=True)
-                        df_hasil = df_hasil.rename(columns={
-                            'NCF': 'Nilai Kekuatan Utama',
-                            'NSF': 'Nilai Pendukung',
-                            'Skor Akhir': 'Skor Rekomendasi'
-                        })
-                        st.markdown("### 2. Hasil Nilai Utama, Pendukung, dan Skor Rekomendasi")
-                        st.caption("Semakin besar skor rekomendasi, semakin cocok siswa ditempatkan pada divisi tersebut.")
-                        st.dataframe(df_hasil, hide_index=True, use_container_width=True)
-
-                    render_divider_arabic()
-                    if st.button("💾 Simpan Rekomendasi ke Klasemen", type="primary"):
-                        try:
-                            df_hasil2 = pd.DataFrame(hasil_perh).sort_values("Skor Akhir", ascending=False).reset_index(drop=True)
-                            max_skor = df_hasil2['Skor Akhir'].max()
-                            top = df_hasil2[df_hasil2['Skor Akhir'] == max_skor]
-
-                            cursor.execute("DELETE FROM hasil_ranking WHERE kd_siswa = %s", (kd_siswa,))
-                            saved = []
-                            for _, row in top.iterrows():
-                                id_div = DIVISI_IDS.get(row['Divisi / Peminatan'])
-                                if id_div:
-                                    cursor.execute(
-                                        "INSERT INTO hasil_ranking (kd_siswa, id_divisi, nilai_ncf, nilai_nsf, skor_akhir) VALUES (%s, %s, %s, %s, %s)",
-                                        (kd_siswa, id_div, float(row['NCF']), float(row['NSF']), float(row['Skor Akhir']))
-                                    )
-                                    saved.append(row['Divisi / Peminatan'])
-                            conn.commit()
-                            nama_div = " / ".join(saved)
-                            catat_log(f"Menyimpan hasil ranking ({nama_div}) untuk siswa ID: {kd_siswa}")
-                            st.success(f"✅ Berhasil menyimpan rekomendasi divisi **{nama_div}**! Cek Tab Klasemen.")
-                        except Exception as e:
-                            st.error(f"Kesalahan: {e}")
-
-        with tab_klasemen:
-            render_tabel_klasemen()
-
-    else:
-        render_tabel_klasemen()
-
-
-
-# ---------------------------------------------------------
-# FINAL UI PATCH V3: soft full background, button contrast, rounded topbar
-# ---------------------------------------------------------
-st.markdown("""
-<style>
-    /* 1. Background putih-kebiruan dibuat merata, bukan hanya kanan */
-    html, body, .stApp, [data-testid="stAppViewContainer"] {
-        background:
-            radial-gradient(circle at 18% 18%, rgba(96,165,250,0.22) 0%, rgba(96,165,250,0.10) 24%, transparent 46%),
-            radial-gradient(circle at 82% 10%, rgba(37,99,235,0.18) 0%, rgba(37,99,235,0.09) 28%, transparent 54%),
-            radial-gradient(circle at 50% 92%, rgba(147,197,253,0.24) 0%, rgba(147,197,253,0.10) 35%, transparent 62%),
-            linear-gradient(135deg, #E6F1FF 0%, #F2F8FF 36%, #EAF3FF 72%, #E2EEFF 100%) !important;
-        background-attachment: fixed !important;
-    }
-
-    .main .block-container {
-        background: transparent !important;
-    }
-
-    /* 2. Semua tombol biru / primary di konten harus putih tulisannya */
-    button[kind="primary"],
-    button[kind="primary"] *,
-    button[kind="primary"] p,
-    button[kind="primary"] div,
-    button[kind="primary"] span {
-        color: #FFFFFF !important;
-        fill: #FFFFFF !important;
-    }
-
-    /* 3. Tombol aktif di sidebar juga biru dengan teks putih */
-    section[data-testid="stSidebar"] .stButton > button[kind="primary"] {
-        background: linear-gradient(135deg, rgba(96,165,250,0.40), rgba(37,99,235,0.92)) !important;
-        color: #FFFFFF !important;
-        border: 1px solid rgba(255,255,255,0.45) !important;
-        border-left: 5px solid #F59E0B !important;
-        box-shadow: 0 12px 24px rgba(15,47,116,0.25) !important;
-    }
-
-    section[data-testid="stSidebar"] .stButton > button[kind="primary"] *,
-    section[data-testid="stSidebar"] .stButton > button[kind="primary"] p,
-    section[data-testid="stSidebar"] .stButton > button[kind="primary"] span {
-        color: #FFFFFF !important;
-        font-weight: 800 !important;
-    }
-
-    /* 4. Download button: PDF dan Excel jelas putih */
-    a[data-testid="stDownloadButton"] button,
-    a[data-testid="stDownloadButton"] button *,
-    a[data-testid="stDownloadButton"] button p,
-    a[data-testid="stDownloadButton"] button div,
-    a[data-testid="stDownloadButton"] button span {
-        color: #FFFFFF !important;
-        fill: #FFFFFF !important;
-    }
-
-    a[data-testid="stDownloadButton"] button {
-        background: linear-gradient(135deg, #2563EB, #1E40AF) !important;
-        border: 1px solid #1D4ED8 !important;
-        border-radius: 12px !important;
-        box-shadow: 0 12px 26px rgba(37,99,235,0.22) !important;
-    }
-
-    /* 5. Tombol filter divisi aktif: teks putih */
-    div.stButton > button[kind="primary"],
-    div.stButton > button[kind="primary"] *,
-    div.stButton > button[kind="primary"] p,
-    div.stButton > button[kind="primary"] span {
-        color: #FFFFFF !important;
-    }
-
-    /* 6. Topbar Streamlit custom di function sudah rounded, ini jaga-jaga agar tidak tajam */
-    [data-testid="stHorizontalBlock"] > div:has(div[style*="Tahun Ajaran"]) {
-        border-radius: 16px !important;
-    }
-
-    /* 7. Card tetap lembut dan tidak terlalu putih polos */
-    [data-testid="stMetric"],
-    [data-testid="stForm"],
-    details,
-    [data-testid="stDataFrame"],
-    [data-testid="stVegaLiteChart"] {
-        background: rgba(255,255,255,0.82) !important;
-        border-color: #B7D3FF !important;
-    }
-
-    /* 8. Text di tombol sekunder tetap gelap karena background putih */
-    button[kind="secondary"],
-    button[kind="secondary"] *,
-    button[kind="secondary"] p,
-    button[kind="secondary"] span {
-        color: #102A43 !important;
-    }
-
-    section[data-testid="stSidebar"] button[kind="secondary"],
-    section[data-testid="stSidebar"] button[kind="secondary"] *,
-    section[data-testid="stSidebar"] button[kind="secondary"] p,
-    section[data-testid="stSidebar"] button[kind="secondary"] span {
-        color: #EAF3FF !important;
-    }
-
-    /* 9. Perbaikan kontras teks tombol di alert/area spesifik */
-    .stDownloadButton button:hover,
-    button[kind="primary"]:hover {
-        filter: brightness(0.96);
-    }
-</style>
-""", unsafe_allow_html=True)
-
-
-
-# ---------------------------------------------------------
-# FINAL UI PATCH V4: stronger contrast for all blue buttons
-# ---------------------------------------------------------
-st.markdown("""
-<style>
-    /* Semua tombol primary dan form submit yang berwarna biru harus memakai teks putih */
-    .stButton > button[kind="primary"],
-    .stButton > button[kind="primary"] *,
-    .stButton > button[kind="primary"] p,
-    .stButton > button[kind="primary"] div,
-    .stButton > button[kind="primary"] span,
-    .stFormSubmitButton > button,
-    .stFormSubmitButton > button *,
-    .stFormSubmitButton > button p,
-    .stFormSubmitButton > button div,
-    .stFormSubmitButton > button span,
-    [data-testid="stFormSubmitButton"] button,
-    [data-testid="stFormSubmitButton"] button *,
-    [data-testid="stFormSubmitButton"] button p,
-    [data-testid="stFormSubmitButton"] button div,
-    [data-testid="stFormSubmitButton"] button span {
-        color: #FFFFFF !important;
-        fill: #FFFFFF !important;
-        font-weight: 700 !important;
-    }
-
-    .stFormSubmitButton > button,
-    [data-testid="stFormSubmitButton"] button {
-        background: linear-gradient(135deg, #2563EB, #1E40AF) !important;
-        border: 1px solid #1D4ED8 !important;
-        border-radius: 12px !important;
-        box-shadow: 0 10px 22px rgba(37,99,235,0.20) !important;
-    }
-
-    /* Tombol download PDF dan Excel */
-    .stDownloadButton button,
-    .stDownloadButton button *,
-    .stDownloadButton button p,
-    .stDownloadButton button div,
-    .stDownloadButton button span,
-    a[data-testid="stDownloadButton"] button,
-    a[data-testid="stDownloadButton"] button *,
-    a[data-testid="stDownloadButton"] button p,
-    a[data-testid="stDownloadButton"] button div,
-    a[data-testid="stDownloadButton"] button span {
-        color: #FFFFFF !important;
-        fill: #FFFFFF !important;
-        font-weight: 700 !important;
-    }
-
-    .stDownloadButton button,
-    a[data-testid="stDownloadButton"] button {
-        background: linear-gradient(135deg, #2563EB, #1E40AF) !important;
-        border: 1px solid #1D4ED8 !important;
-        border-radius: 12px !important;
-        box-shadow: 0 10px 22px rgba(37,99,235,0.20) !important;
-    }
-
-    /* Tombol filter divisi aktif dan tombol aktif lainnya */
-    div[data-testid="stButton"] button[kind="primary"],
-    div[data-testid="stButton"] button[kind="primary"] *,
-    div[data-testid="stButton"] button[kind="primary"] p,
-    div[data-testid="stButton"] button[kind="primary"] div,
-    div[data-testid="stButton"] button[kind="primary"] span {
-        color: #FFFFFF !important;
-        fill: #FFFFFF !important;
-        font-weight: 700 !important;
-    }
-
-    /* Tombol logout di sidebar: karena background-nya gelap transparan, teksnya juga putih */
-    section[data-testid="stSidebar"] .stButton > button,
-    section[data-testid="stSidebar"] .stButton > button *,
-    section[data-testid="stSidebar"] .stButton > button p,
-    section[data-testid="stSidebar"] .stButton > button span {
-        color: #FFFFFF !important;
-    }
-
-    /* Tapi kartu akun aktif di sidebar tetap gelap teksnya karena background putih */
-    section[data-testid="stSidebar"] div[style*="Akun Aktif"],
-    section[data-testid="stSidebar"] div[style*="Akun Aktif"] * {
-        color: inherit !important;
-    }
-
-    /* Input password eye icon tetap terlihat */
-    [data-testid="stTextInput"] button,
-    [data-testid="stTextInput"] button *,
-    div[data-baseweb="input"] button,
-    div[data-baseweb="input"] button * {
-        color: #0F2F74 !important;
-        fill: #0F2F74 !important;
-    }
-
-    /* Jaga background utama tetap biru lembut merata */
-    html, body, .stApp, [data-testid="stAppViewContainer"] {
-        background:
-            radial-gradient(circle at 14% 14%, rgba(96,165,250,0.25) 0%, rgba(96,165,250,0.12) 30%, transparent 58%),
-            radial-gradient(circle at 84% 12%, rgba(37,99,235,0.20) 0%, rgba(37,99,235,0.10) 34%, transparent 62%),
-            radial-gradient(circle at 50% 92%, rgba(147,197,253,0.26) 0%, rgba(147,197,253,0.12) 38%, transparent 66%),
-            linear-gradient(135deg, #E6F1FF 0%, #F2F8FF 34%, #EAF3FF 72%, #E0EDFF 100%) !important;
-        background-attachment: fixed !important;
-    }
-</style>
-""", unsafe_allow_html=True)
-
-
-
-# ---------------------------------------------------------
-# FINAL UI PATCH V6: clean dashboard chart and top-5 panel
-# ---------------------------------------------------------
-st.markdown("""
-<style>
-    .rm-section-title {
-        background: rgba(255,255,255,0.88);
-        border: 1px solid #B7D3FF;
-        border-radius: 16px;
-        padding: 15px 16px;
-        margin-bottom: 10px;
-        box-shadow: 0 10px 24px rgba(30,64,175,0.08);
-        font-size: 13px;
-        font-weight: 800;
-        color: #0F2F74;
-    }
-
-    /* Chart langsung dijadikan card, bukan dibungkus div kosong */
-    [data-testid="stVegaLiteChart"] {
-        background: rgba(255,255,255,0.88) !important;
-        border: 1px solid #B7D3FF !important;
-        border-radius: 16px !important;
-        padding: 16px 16px 8px 16px !important;
-        box-shadow: 0 12px 28px rgba(30,64,175,0.10) !important;
-        overflow: hidden !important;
-        box-sizing: border-box !important;
-    }
-
-    [data-testid="stVegaLiteChart"] > div {
-        border-radius: 12px !important;
-        overflow: hidden !important;
-    }
-
-    /* Khusus HP: biar bar yang kepotong (mis. PSDM) bisa digeser ke kanan,
-       bukan ketutup permanen. Desktop tidak berubah karena ada di dalam media query. */
-    @media (max-width: 768px) {
-        [data-testid="stVegaLiteChart"] {
-            overflow-x: auto !important;
-            overflow-y: hidden !important;
-            -webkit-overflow-scrolling: touch !important;
-        }
-        [data-testid="stVegaLiteChart"] > div {
-            overflow: visible !important;
-        }
-    }
-
-    .rm-top-panel {
-        background: rgba(255,255,255,0.88);
-        border: 1px solid #B7D3FF;
-        border-radius: 16px;
-        padding: 15px 16px;
-        box-shadow: 0 12px 28px rgba(30,64,175,0.10);
-        min-height: 438px;
-        box-sizing: border-box;
-    }
-
-    .rm-top-title {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 13px;
-        font-weight: 800;
-        color: #0F2F74;
-        padding-bottom: 13px;
-        margin-bottom: 12px;
-        border-bottom: 1px solid rgba(147,197,253,0.72);
-    }
-
-    .rm-top-item {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        background: rgba(239,246,255,0.92);
-        border: 1px solid #93C5FD;
-        border-radius: 13px;
-        padding: 10px 12px;
-        margin-bottom: 9px;
-        min-height: 56px;
-        box-sizing: border-box;
-    }
-
-    .rm-top-item.first {
-        background: rgba(255,247,237,0.92);
-        border-color: #F59E0B;
-    }
-
-    .rm-top-item:last-child {
-        margin-bottom: 0;
-    }
-</style>
-""", unsafe_allow_html=True)
-
-
-
-# ---------------------------------------------------------
-# FINAL SAFE PATCH: TIGHTER TOP GAP WITHOUT CHANGING DESIGN
-# ---------------------------------------------------------
-st.markdown("""
-<style>
-    /* Mengurangi jarak kosong antara toolbar Streamlit dan konten aplikasi.
-       Tidak mengubah layout, tabel, ranking, chart, atau desain utama. */
-    .block-container {
-        padding-top: 0.3rem !important;
-        padding-bottom: 2rem !important;
-    }
-
-    /* Sidebar dibuat lebih rapat ke atas agar logo tidak terlalu jauh dari tombol buka/tutup sidebar. */
-    section[data-testid="stSidebar"] > div:first-child {
-        padding-top: 0.1rem !important;
-    }
-
-    div[data-testid="stSidebarUserContent"] {
-        padding-top: 0 !important;
-    }
-
-    /* Khusus layar HP: lebih rapat lagi, tapi tetap aman dari toolbar browser/Streamlit. */
-    @media (max-width: 768px) {
-        .block-container {
-            padding-top: 0.1rem !important;
-            padding-left: 0.9rem !important;
-            padding-right: 0.9rem !important;
+        MINAT_MAP = {
+            "Syiar": "Syiar",
+            "Tilawah": "Tilawah (Kesenian)",
+            "Tilawah (Kesenian)": "Tilawah (Kesenian)",
+            "Da'i": "Da'i (Kesenian)",
+            "Da'i (Kesenian)": "Da'i (Kesenian)",
+            "Kaligrafi": "Seni/Kaligrafi",
+            "Seni/Kaligrafi": "Seni/Kaligrafi",
+            "PSDM": "PSDM",
+            "Sosial": "Sosial",
+            "Takmir Musholla": "Takmir Musholla",
+            "Cerdas Cermat Islam": "CCI (Kesenian)",
+            "CCI": "CCI (Kesenian)",
+            "CCI (Kesenian)": "CCI (Kesenian)",
+            "Tahfidz": "Tahfidz (Kesenian)",
+            "Tahfidz (Kesenian)": "Tahfidz (Kesenian)",
         }
 
-        section[data-testid="stSidebar"] > div:first-child {
-            padding-top: 0.05rem !important;
-        }
-    }
-</style>
-""", unsafe_allow_html=True)
+        if mode_db:
+            cursor.execute("""
+                SELECT s.kd_siswa, s.nama_siswa, s.kelas, n.id_kriteria, n.nilai_aktual
+                FROM siswa s
+                JOIN nilai_siswa n ON s.kd_siswa = n.kd_siswa
+                ORDER BY s.kd_siswa ASC, n.id_kriteria ASC
+            """)
+            rows_db = cursor.fetchall()
+            if not rows_db:
+                st.warning("⚠️ Belum ada data nilai siswa di database MySQL. Silakan input penilaian 5 kriteria terlebih dahulu atau gunakan mode Upload Excel GForm.")
+                return
 
+            grouped = {}
+            for r in rows_db:
+                kd = r["kd_siswa"]
+                if kd not in grouped:
+                    grouped[kd] = {
+                        "kd_siswa": kd,
+                        "Nama Siswa": r["nama_siswa"],
+                        "Kelas": str(r["kelas"]),
+                        "Minat Awal": "Tidak Ada",
+                    }
+                grouped[kd][f"K{r['id_kriteria']}"] = int(r["nilai_aktual"])
 
-# ---------------------------------------------------------
-# 12. ROUTING UTAMA & SIDEBAR
-# ---------------------------------------------------------
-if not st.session_state['logged_in']:
-    with st.sidebar:
-        render_sidebar_logo()
+            valid_rows = [v for v in grouped.values() if all(k in v for k in K_LIST)]
+            if not valid_rows:
+                st.warning("⚠️ Belum ada siswa yang memiliki kelengkapan nilai pada 5 kriteria (K1–K5) di database.")
+                return
 
-        if st.session_state['menu_aktif'] != "Login Akses":
-            st.markdown("<div style='padding:8px 4px 6px;font-size:10px;color:#DBEAFE;text-transform:uppercase;letter-spacing:1.8px;margin-top:8px;font-weight:800;'>Menu Publik</div>", unsafe_allow_html=True)
-            render_sidebar_menu(["🏠 Dashboard", "⭐ Hasil Ranking"], key_prefix="public_menu")
-
-            st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
-            if st.button("🔐 Login Akses", type="primary", use_container_width=True, key="sidebar_login_access"):
-                st.session_state['menu_aktif'] = "Login Akses"
-                st.session_state['_auto_close_sidebar'] = True
-                st.rerun()
-
-            st.divider()
-            render_sidebar_access_note("public")
+            df_input = pd.DataFrame(valid_rows)
+            df_input.insert(0, "Kode", [f"M{i:02d}" for i in range(1, len(df_input) + 1)])
+            st.info(f"ℹ️ Ditemukan **{len(df_input)} siswa** di database MySQL dengan 5 nilai kriteria lengkap (K1–K5). Anda dapat menambahkan/mengedit kolom *Minat Awal* di bawah jika ingin mengaktifkan pemecah seri berbasis minat.")
         else:
-            st.markdown("<div style='padding:8px 4px 6px;font-size:10px;color:#DBEAFE;text-transform:uppercase;letter-spacing:1.8px;margin-top:8px;font-weight:800;'>Portal Login</div>", unsafe_allow_html=True)
-            if st.button("← Kembali ke Dashboard", use_container_width=True, key="sidebar_back_dashboard"):
-                st.session_state['menu_aktif'] = "🏠 Dashboard"
-                st.session_state['_auto_close_sidebar'] = True
-                st.rerun()
-            st.divider()
-            render_sidebar_access_note("login")
+            uploaded_file = st.file_uploader(
+                "Unggah file Excel Google Form (contoh: JAWABAN Form Pemetaan Minat & Bakat Anggota Rohis...xlsx)",
+                type=["xlsx", "xls"],
+                key="bilp_excel_uploader"
+            )
+            if uploaded_file is None:
+                st.info("📌 Silakan unggah file Excel GForm 40 anggota untuk menjalankan simulasi BILP dan uji sensitivitas sesuai artikel.")
+                return
+            try:
+                xls_up = pd.ExcelFile(uploaded_file)
+                df_raw = pd.read_excel(uploaded_file, sheet_name=xls_up.sheet_names[0])
+                if df_raw.shape[1] < 8:
+                    st.error("❌ Format kolom Excel tidak sesuai (minimal 8 kolom: Nama, Kelas, Peminatan Awal, dan 5 kriteria K1–K5).")
+                    return
+                k_cols = df_raw.columns[3:8]
+                tmp = pd.DataFrame()
+                tmp["Kode"] = [f"M{i:02d}" for i in range(1, len(df_raw) + 1)]
+                tmp["kd_siswa"] = [None] * len(df_raw)
+                tmp["Nama Siswa"] = df_raw.iloc[:, 0].astype(str).str.strip()
+                tmp["Kelas"] = df_raw.iloc[:, 1].astype(str).str.strip()
+                raw_minat = df_raw.iloc[:, 2].astype(str).str.strip()
+                tmp["Minat Awal"] = raw_minat.map(lambda x: MINAT_MAP.get(x, "Tidak Ada"))
+                for idx_k, col_k in enumerate(k_cols, 1):
+                    extracted = df_raw[col_k].astype(str).str.extract(r"\((\d+)\)")[0]
+                    if extracted.isnull().any():
+                        extracted = pd.to_numeric(df_raw[col_k], errors="coerce")
+                    tmp[f"K{idx_k}"] = extracted.astype(int)
+                df_input = tmp
+                st.success(f"✅ Berhasil memuat **{len(df_input)} anggota** dari berkas Excel (`{uploaded_file.name}`).")
+            except Exception as e:
+                st.error(f"❌ Gagal membaca berkas Excel: {e}")
+                return
 
-    page = st.session_state['menu_aktif']
-    if page == "🏠 Dashboard":
-        halaman_dashboard()
-    elif page == "⭐ Hasil Ranking":
-        halaman_hasil_spk()
-    elif page == "Login Akses":
-        halaman_login()
+        render_divider_arabic()
 
-else:
-    with st.sidebar:
-        render_sidebar_logo()
+        # 2. Konfigurasi Parameter Model BILP & Profile Matching
+        st.markdown("##### ⚙️ Konfigurasi Parameter Optimasi BILP")
+        c_cfg1, c_cfg2, c_cfg3, c_cfg4 = st.columns(4)
+        with c_cfg1:
+            pilihan_div = st.selectbox(
+                "Konfigurasi Divisi:",
+                options=["8 Divisi Aktif (Tanpa Sosial)", "9 Divisi (Baseline Aplikasi)"],
+                index=0,
+                key="bilp_mode_div"
+            )
+        with c_cfg2:
+            rasio_opsi = st.selectbox(
+                "Rasio Bobot CF : SF:",
+                options=["60:40 (Baseline)", "50:50", "70:30", "80:20"],
+                index=0,
+                key="bilp_rasio_cfsf"
+            )
+        with c_cfg3:
+            mode_gap_label = st.selectbox(
+                "Skema Pembobotan GAP:",
+                options=["GAP Konvensional", "GAP Ambang Minimum (GAP ≥ 0 → 5,0)"],
+                index=0,
+                key="bilp_mode_gap"
+            )
+        with c_cfg4:
+            eps_minat = st.number_input(
+                "Bobot Tie-Break Minat (ε):",
+                min_value=0.0,
+                max_value=0.10,
+                value=0.01,
+                step=0.01,
+                format="%.2f",
+                key="bilp_eps_minat",
+                help="Nilai 0,01 memecah skor seri sesuai minat awal tanpa mengalahkan selisih kompetensi yang signifikan. Isi 0,00 untuk BILP murni."
+            )
 
-        role_aktif = st.session_state['role'].lower()
-        username = st.session_state['username']
+        div_list = [d for d in TARGET_DIVISI.keys() if d != "Sosial"] if pilihan_div.startswith("8") else list(TARGET_DIVISI.keys())
+        alpha_map = {"50:50": 0.50, "60:40 (Baseline)": 0.60, "70:30": 0.70, "80:20": 0.80}
+        alpha_cf = alpha_map[rasio_opsi]
+        mode_gap = "minimum" if "Minimum" in mode_gap_label else "konvensional"
 
-        if role_aktif == 'pengurus':
-            daftar_menu = ["🏠 Dashboard", "👥 Data Anggota", "⭐ Hasil Ranking", "⚙️ Pengaturan"]
-        elif role_aktif == 'pembina':
-            daftar_menu = ["🏠 Dashboard", "📝 Input Penilaian", "⭐ Hasil Ranking", "⚙️ Pengaturan"]
-        else:
-            daftar_menu = ["🏠 Dashboard", "⚙️ Pengaturan"]
+        N = len(df_input)
+        D = len(div_list)
 
-        st.markdown("<div style='padding:8px 4px 6px;font-size:10px;color:#DBEAFE;text-transform:uppercase;letter-spacing:1.8px;margin-top:8px;font-weight:800;'>Menu Utama</div>", unsafe_allow_html=True)
-        render_sidebar_menu(daftar_menu, key_prefix="main_menu")
-        menu_pilihan = st.session_state.get('menu_aktif') or daftar_menu[0]
-        if menu_pilihan not in daftar_menu:
-            menu_pilihan = daftar_menu[0]
-            st.session_state['menu_aktif'] = menu_pilihan
+        # Opsional: Edit minat awal jika dari DB
+        if mode_db:
+            with st.expander("📝 Opsional: Atur Minat Awal Siswa (Untuk Tie-Breaker ε)", expanded=False):
+                st.caption("Database tidak menyimpan kolom minat awal. Anda dapat memilih minat awal siswa di sini sebelum menjalankan BILP, atau biarkan 'Tidak Ada' untuk optimasi berbasis kompetensi murni.")
+                opsi_minat = ["Tidak Ada"] + div_list
+                df_edit_view = df_input[["Kode", "Nama Siswa", "Kelas", "K1", "K2", "K3", "K4", "K5", "Minat Awal"]].copy()
+                edited = st.data_editor(
+                    df_edit_view,
+                    column_config={
+                        "Minat Awal": st.column_config.SelectboxColumn("Minat Awal", options=opsi_minat, required=True)
+                    },
+                    disabled=["Kode", "Nama Siswa", "Kelas", "K1", "K2", "K3", "K4", "K5"],
+                    hide_index=True,
+                    use_container_width=True,
+                    key="bilp_editor_minat_db"
+                )
+                df_input["Minat Awal"] = edited["Minat Awal"].values
 
-        st.divider()
-        render_sidebar_user_card(username, role_aktif)
+        # 3. Pengaturan Batas Kapasitas Divisi (Seragam atau Kustom per Divisi)
+        mode_kap = st.radio(
+            "📏 Pengaturan Batas Kapasitas per Divisi (L_d s.d. U_d):",
+            options=["Seragam untuk Semua Divisi (Simulasi Berimbang)", "Kustom per Divisi"],
+            horizontal=True,
+            key="bilp_mode_kap"
+        )
 
-        st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
-        if st.button("Keluar 🚪", use_container_width=True, key="sidebar_logout"):
-            dialog_konfirmasi_logout()
-
-    if menu_pilihan == "🏠 Dashboard":
-        halaman_dashboard()
-    elif menu_pilihan == "👥 Data Anggota":
-        halaman_data_siswa()
-    elif menu_pilihan == "📝 Input Penilaian":
-        halaman_input_nilai()
-    elif menu_pilihan == "⭐ Hasil Ranking":
-        halaman_hasil_spk()
-    elif menu_pilihan == "⚙️ Pengaturan":
-        halaman_profil()
-
-# ---------------------------------------------------------
-# 13. AUTO-CLOSE SIDEBAR DI HP SETELAH NAVIGASI MENU
-# ---------------------------------------------------------
-if st.session_state.pop('_auto_close_sidebar', False):
-    close_sidebar_on_mobile()
+        default_L = max(0, (N // D) - 1) if (N == 40 and D == 8) else (N // D)
+        default_U
