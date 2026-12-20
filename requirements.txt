@@ -2,7 +2,6 @@ streamlit
 numpy
 pandas
 scipy
-mysql-connector-python
 altair
 openpyxl
 fpdf
