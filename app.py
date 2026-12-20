@@ -6,14 +6,7 @@ import time
 import datetime
 import altair as alt
 
-# BILP: SciPy MILP solver (HiGHS). Digunakan hanya pada halaman optimasi.
-import numpy as np
-try:
-    from scipy.optimize import milp, LinearConstraint, Bounds
-    SCIPY_MILP_AVAILABLE = True
-except ImportError:
-    milp = LinearConstraint = Bounds = None
-    SCIPY_MILP_AVAILABLE = False
+# BILP: NumPy/SciPy dimuat secara lazy hanya saat optimasi dipanggil.
 
 # ---------------------------------------------------------
 # 1. KONFIGURASI HALAMAN & TEMA ROHIS BLUE ELEGANT
@@ -838,26 +831,31 @@ def create_new_connection():
         user=st.secrets["DB_USER"],                                                                                                                                                                                                                                                                                                                                                                                                                                              
         password=st.secrets["DB_PASS"],                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
         database=st.secrets["DB_NAME"],                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
-        use_pure=True,                                                                                                                                   
+        use_pure=True,
+        connection_timeout=10,                                                                                                                                   
         autocommit=True # Wajib agar data langsung tersimpan                                                                                                                             
     )                                                                                                                                                                                                                                                                
 
-# 1. Simpan koneksi secara eksklusif untuk masing-masing user (Private Session)
-if 'db_conn' not in st.session_state:
-    st.session_state['db_conn'] = create_new_connection()
-
-conn = st.session_state['db_conn']
-
-# 2. Fitur Auto-Reconnect: Cek denyut nadi koneksi sebelum ngapa-ngapain
+# Koneksi database diperlukan oleh halaman aplikasi. Timeout dan diagnostik
+# mencegah proses startup menunggu tanpa batas ketika database tidak terjangkau.
 try:
-    conn.ping(reconnect=True, attempts=3, delay=1)
-except Exception:
-    # Kalau terowongan diputus karena user kelamaan AFK, otomatis bikin baru!
-    st.session_state['db_conn'] = create_new_connection()
+    if 'db_conn' not in st.session_state:
+        st.session_state['db_conn'] = create_new_connection()
     conn = st.session_state['db_conn']
-
-# 3. Bikin kursor khusus untuk eksekusi query
-cursor = conn.cursor(dictionary=True)                                                                                                                                                                                                                  
+    try:
+        conn.ping(reconnect=True, attempts=2, delay=1)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        st.session_state['db_conn'] = create_new_connection()
+        conn = st.session_state['db_conn']
+    cursor = conn.cursor(dictionary=True)
+except Exception as db_exc:
+    st.error("Koneksi database ROHIS-MATCH gagal. Periksa DB_HOST, DB_PORT, DB_USER, DB_PASS, DB_NAME pada Streamlit Secrets dan status server database.")
+    st.code(str(db_exc))
+    st.stop()                                                                                                                                                                                                                  
 
 # ---------------------------------------------------------
 # 4. SESSION STATE & LOGGING
@@ -2497,18 +2495,24 @@ def bilp_hitungan_profile_matching(nilai_aktual, divisi):
                 "Periksa nilai aktual dan profil target."
             )
         weights.append(BILP_GAP_WEIGHTS[gap])
-    ncf = float(np.mean([weights[i] for i in core_idx]))
-    nsf = float(np.mean([weights[i] for i in secondary_idx]))
+    from statistics import mean
+    ncf = float(mean([weights[i] for i in core_idx]))
+    nsf = float(mean([weights[i] for i in secondary_idx]))
     return (0.60 * ncf) + (0.40 * nsf)
 
 
 def bilp_solve_assignment(df_scores, preferences, lower_capacity=4,
                           upper_capacity=6, preference_bonus=0.01):
     """Menyelesaikan BILP: satu divisi per anggota dan batas kapasitas divisi."""
-    if not SCIPY_MILP_AVAILABLE:
+    # Solver native dimuat hanya ketika optimasi benar-benar dijalankan.
+    try:
+        import numpy as np
+        from scipy.optimize import milp, LinearConstraint, Bounds
+    except Exception as import_exc:
         raise RuntimeError(
-            "SciPy MILP belum tersedia. Tambahkan scipy>=1.9.0 ke requirements.txt."
-        )
+            "Library NumPy/SciPy MILP gagal dimuat. Gunakan Python 3.12 dan "
+            "versi dependency yang dipin. Detail: " + str(import_exc)
+        ) from import_exc
 
     score_matrix = df_scores[BILP_DIVISIONS].to_numpy(dtype=float)
     n_members, n_divisions = score_matrix.shape
@@ -2600,10 +2604,6 @@ def halaman_optimasi_bilp():
         "hasil simulasi dan TIDAK mengganti tabel hasil_ranking Profile Matching. "
         "Keputusan akhir penempatan tetap berada pada Pembina/organisasi."
     )
-
-    if not SCIPY_MILP_AVAILABLE:
-        st.error("Library SciPy MILP belum terpasang. Tambahkan `scipy>=1.9.0` pada requirements.txt lalu deploy ulang.")
-        return
 
     try:
         bilp_ensure_preference_table()
